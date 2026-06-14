@@ -1,0 +1,32 @@
+project(test_sql)
+
+add_definitions(-DDEV_MODE)
+
+set(${PROJECT_NAME}_SOURCES
+        test_primitive.cpp
+        test_create_drop.cpp
+        test_select.cpp
+        test_delete.cpp
+        test_insert.cpp
+        test_join.cpp
+        test_update.cpp
+        test_errors.cpp
+        test_function.cpp
+        test_parameter.cpp
+        test_checkpoint.cpp
+        test_constraints_ddl.cpp
+        test_parser_extension.cpp
+)
+
+add_executable(${PROJECT_NAME} main.cpp ${${PROJECT_NAME}_SOURCES})
+
+target_link_libraries(
+    ${PROJECT_NAME} PRIVATE
+    otterbrix::sql
+    otterbrix::demo_extension
+    Catch2::Catch2
+)
+
+include(CTest)
+include(Catch)
+catch_discover_tests(${PROJECT_NAME})

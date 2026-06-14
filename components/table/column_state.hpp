@@ -1,0 +1,406 @@
+#pragma once
+#include <components/types/types.hpp>
+#include <core/operations_helper.hpp>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include <components/table/storage/buffer_handle.hpp>
+
+#include <components/expressions/forward.hpp>
+#include <components/types/logical_value.hpp>
+
+namespace components::table {
+    class row_group_t;
+    struct table_append_state;
+    struct uncompressed_string_segment_state;
+
+    class column_data_t;
+
+    namespace storage {
+        class block_manager_t;
+        class buffer_handle_t;
+        class block_handle_t;
+        struct block_pointer_t;
+    } // namespace storage
+
+    class column_segment_t;
+    struct column_segment_state;
+
+    struct storage_index_t {
+        storage_index_t()
+            : index_(storage::INVALID_INDEX) {}
+        explicit storage_index_t(uint64_t index)
+            : index_(index) {}
+        storage_index_t(uint64_t index, std::vector<storage_index_t> child_indexes)
+            : index_(index)
+            , child_indexes_(std::move(child_indexes)) {}
+
+        bool operator==(const storage_index_t& rhs) const { return index_ == rhs.index_; }
+        bool operator!=(const storage_index_t& rhs) const { return index_ != rhs.index_; }
+        bool operator<(const storage_index_t& rhs) const { return index_ < rhs.index_; }
+        uint64_t primary_index() const { return index_; }
+        bool has_children() const { return !child_indexes_.empty(); }
+        uint64_t child_index_count() const { return child_indexes_.size(); }
+        const storage_index_t& child_index(uint64_t idx) const { return child_indexes_[idx]; }
+        storage_index_t& child_index(uint64_t idx) { return child_indexes_[idx]; }
+        const std::vector<storage_index_t>& child_indexes() const { return child_indexes_; }
+        void add_child_index(storage_index_t new_index) { child_indexes_.push_back(std::move(new_index)); }
+        void set_index(uint64_t new_index) { index_ = new_index; }
+        bool is_row_id_column() const { return index_ == storage::INVALID_INDEX; }
+
+    private:
+        uint64_t index_;
+        std::vector<storage_index_t> child_indexes_;
+    };
+
+    enum class table_filter_type : uint8_t
+    {
+        CONSTANT_COMPARISON = 0,
+        IS_NULL = 1,
+        IS_NOT_NULL = 2,
+        CONJUNCTION_OR = 3,
+        CONJUNCTION_AND = 4
+    };
+
+    // TODO: support function_expr in order to avoid full_scans
+    class table_filter_t {
+    public:
+        explicit table_filter_t(expressions::compare_type filter_type)
+            : filter_type(filter_type) {}
+        virtual ~table_filter_t() = default;
+
+        expressions::compare_type filter_type;
+
+        virtual std::unique_ptr<table_filter_t> copy() const = 0;
+        virtual bool equals(const table_filter_t& other) const { return filter_type == other.filter_type; }
+
+        template<class TARGET>
+        TARGET& cast() {
+            return reinterpret_cast<TARGET&>(*this);
+        }
+
+        template<class TARGET>
+        const TARGET& cast() const {
+            return reinterpret_cast<const TARGET&>(*this);
+        }
+    };
+
+    class constant_filter_t : public table_filter_t {
+    public:
+        constant_filter_t(expressions::compare_type comparison_type,
+                          types::logical_value_t constant,
+                          std::pmr::vector<uint64_t> table_indices)
+            : table_filter_t(comparison_type)
+            , constant(std::move(constant))
+            , table_indices(std::move(table_indices)) {}
+
+        bool compare(const types::logical_value_t& value) const;
+        template<typename T>
+        bool compare(T value) const;
+        bool equals(const table_filter_t& other) const override;
+        std::unique_ptr<table_filter_t> copy() const override;
+
+        types::logical_value_t constant;
+        std::pmr::vector<uint64_t> table_indices;
+    };
+
+    template<typename T>
+    bool constant_filter_t::compare(T value) const {
+        T predicate;
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            auto const_type = constant.type().type();
+            if (const_type == types::logical_type::DOUBLE) {
+                predicate = static_cast<T>(constant.value<double>());
+            } else if (const_type == types::logical_type::FLOAT) {
+                predicate = static_cast<T>(constant.value<float>());
+            } else if constexpr (sizeof(T) == 4) {
+                // INT32 column (DATE = days since epoch). Widen to µs when constant is a µs-based duration.
+                if (const_type == types::logical_type::TIMESTAMP || const_type == types::logical_type::TIMESTAMP_TZ) {
+                    const int64_t as_us = static_cast<int64_t>(value) * int64_t{86400} * int64_t{1000000};
+                    return compare(as_us);
+                }
+                predicate = constant.value<T>();
+            } else if constexpr (sizeof(T) == 8) {
+                // INT64 column (TIME/TIMESTAMP/TIMESTAMP_TZ = µs). Convert DATE constant (days) to µs.
+                if (const_type == types::logical_type::DATE) {
+                    predicate = static_cast<T>(constant.value<int32_t>()) * T{86400} * T{1000000};
+                } else {
+                    predicate = constant.value<T>();
+                }
+            } else {
+                predicate = constant.value<T>();
+            }
+        } else if constexpr (std::is_floating_point_v<T>) {
+            auto const_type = constant.type().type();
+            if (const_type != types::logical_type::DOUBLE && const_type != types::logical_type::FLOAT) {
+                predicate = static_cast<T>(constant.value<int64_t>());
+            } else {
+                predicate = constant.value<T>();
+            }
+        } else {
+            predicate = constant.value<T>();
+        }
+        if (core::is_equals(value, predicate)) {
+            switch (filter_type) {
+                case expressions::compare_type::eq:
+                case expressions::compare_type::gte:
+                case expressions::compare_type::lte:
+                case expressions::compare_type::all_true:
+                    return true;
+                default:
+                    return false;
+            }
+        } else if (value < predicate) {
+            switch (filter_type) {
+                case expressions::compare_type::ne:
+                case expressions::compare_type::lt:
+                case expressions::compare_type::lte:
+                case expressions::compare_type::all_true:
+                    return true;
+                default:
+                    return false;
+            }
+        } else {
+            switch (filter_type) {
+                case expressions::compare_type::ne:
+                case expressions::compare_type::gt:
+                case expressions::compare_type::gte:
+                case expressions::compare_type::all_true:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    class is_null_filter_t : public table_filter_t {
+    public:
+        is_null_filter_t(expressions::compare_type type, std::pmr::vector<uint64_t> table_indices)
+            : table_filter_t(type)
+            , table_indices(std::move(table_indices)) {}
+
+        std::unique_ptr<table_filter_t> copy() const override {
+            return std::make_unique<is_null_filter_t>(filter_type, table_indices);
+        }
+        bool equals(const table_filter_t& other) const override { return table_filter_t::equals(other); }
+
+        std::pmr::vector<uint64_t> table_indices;
+    };
+
+    // IN-list filter ("col IN (v1, v2, ...)") used by S5 batch resolve in M4.
+    // Treats the membership test as compare_type::EQUALS with multiple constants — every
+    // existing constant_filter_t dispatch site falls back to a linear contains() check until
+    // the dispatch sites are widened (M4 Risk: filter_dispatch_sites_pending).
+    // Rationale (doc §5 lines 1032+): one batch scan beats N individual EQUAL scans when
+    // resolving a query plan that touches many tables / functions at once.
+    class set_membership_filter_t : public table_filter_t {
+    public:
+        set_membership_filter_t(std::pmr::vector<types::logical_value_t> values,
+                                std::pmr::vector<uint64_t> table_indices)
+            : table_filter_t(expressions::compare_type::eq)
+            , values(std::move(values))
+            , table_indices(std::move(table_indices)) {}
+
+        bool contains(const types::logical_value_t& value) const {
+            for (const auto& v : values) {
+                if (v == value) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::unique_ptr<table_filter_t> copy() const override {
+            return std::make_unique<set_membership_filter_t>(values, table_indices);
+        }
+        bool equals(const table_filter_t& other) const override {
+            if (!table_filter_t::equals(other))
+                return false;
+            const auto& o = static_cast<const set_membership_filter_t&>(other);
+            if (values.size() != o.values.size())
+                return false;
+            for (size_t i = 0; i < values.size(); i++) {
+                if (!(values[i] == o.values[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        std::pmr::vector<types::logical_value_t> values;
+        std::pmr::vector<uint64_t> table_indices;
+    };
+
+    // Dispatch helper used by all storage filter sites. Replaces the
+    //     `filter->cast<constant_filter_t>().compare(value)` pattern with one that handles
+    // set_membership_filter_t too. Constructs a temporary logical_value_t on the default
+    // pmr resource for the membership probe — fine for a 1-shot bool, no escape.
+    // Templated on the value type (fixed-width T, bool for validity, string_view).
+    template<typename T>
+    inline bool table_filter_dispatch(const table_filter_t* filter, T value) {
+        if (auto* set = dynamic_cast<const set_membership_filter_t*>(filter)) {
+            return set->contains(types::logical_value_t{std::pmr::get_default_resource(), value});
+        }
+        return filter->cast<constant_filter_t>().compare(value);
+    }
+
+    // Helper: both constant_filter_t and set_membership_filter_t expose table_indices
+    // (the column path within a struct/list); is_null_filter_t too. This unifies access
+    // for sites that need to navigate sub-columns regardless of which filter kind landed.
+    inline const std::pmr::vector<uint64_t>& table_filter_table_indices(const table_filter_t* filter) {
+        if (auto* set = dynamic_cast<const set_membership_filter_t*>(filter)) {
+            return set->table_indices;
+        }
+        if (auto* nul = dynamic_cast<const is_null_filter_t*>(filter)) {
+            return nul->table_indices;
+        }
+        return filter->cast<constant_filter_t>().table_indices;
+    }
+
+    class conjunction_filter_t : public table_filter_t {
+    public:
+        explicit conjunction_filter_t(expressions::compare_type filter_type)
+            : table_filter_t(filter_type) {}
+        ~conjunction_filter_t() override = default;
+
+        bool equals(const table_filter_t& other) const override;
+
+        std::vector<std::unique_ptr<table_filter_t>> child_filters;
+    };
+
+    class conjunction_or_filter_t : public conjunction_filter_t {
+    public:
+        conjunction_or_filter_t()
+            : conjunction_filter_t(expressions::compare_type::union_or) {}
+
+        std::unique_ptr<table_filter_t> copy() const override;
+    };
+
+    class conjunction_and_filter_t : public conjunction_filter_t {
+    public:
+        conjunction_and_filter_t()
+            : conjunction_filter_t(expressions::compare_type::union_and) {}
+
+        std::unique_ptr<table_filter_t> copy() const override;
+    };
+
+    class conjunction_not_filter_t : public conjunction_filter_t {
+    public:
+        conjunction_not_filter_t()
+            : conjunction_filter_t(expressions::compare_type::union_not) {}
+
+        std::unique_ptr<table_filter_t> copy() const override;
+    };
+
+    struct column_segment_state {
+        virtual ~column_segment_state() = default;
+
+        template<typename TARGET>
+        TARGET& cast() {
+            return reinterpret_cast<TARGET&>(*this);
+        }
+        template<typename TARGET>
+        const TARGET& cast() const {
+            return reinterpret_cast<const TARGET&>(*this);
+        }
+
+        std::vector<uint32_t> blocks;
+    };
+
+    struct column_append_state {
+        column_segment_t* current;
+        std::vector<column_append_state> child_appends;
+        std::unique_ptr<std::unique_lock<std::mutex>> lock;
+        std::unique_ptr<storage::buffer_handle_t> handle;
+    };
+
+    struct row_group_append_state {
+        explicit row_group_append_state(table_append_state& parent)
+            : parent(parent) {}
+
+        table_append_state& parent;
+        row_group_t* row_group = nullptr;
+        std::unique_ptr<column_append_state[]> states;
+        uint64_t offset_in_row_group = 0;
+    };
+    struct column_scan_state {
+        column_segment_t* current = nullptr;
+        int64_t row_index = 0;
+        int64_t internal_index = 0;
+        std::unique_ptr<storage::buffer_handle_t> scan_state;
+        std::vector<column_scan_state> child_states;
+        bool initialized = false;
+        bool segment_checked = false;
+        std::vector<std::unique_ptr<storage::buffer_handle_t>> previous_states;
+        uint64_t last_offset = 0;
+        uint64_t result_offset = 0;
+        std::vector<bool> scan_child_column;
+
+        void initialize(const types::complex_logical_type& type, const std::vector<storage_index_t>& children);
+        void initialize(const types::complex_logical_type& type);
+        void next(uint64_t count);
+    };
+
+    struct column_fetch_state {
+        std::unordered_map<uint64_t, storage::buffer_handle_t> handles;
+        std::vector<std::unique_ptr<column_fetch_state>> child_states;
+
+        storage::buffer_handle_t& get_or_insert_handle(column_segment_t& segment);
+    };
+
+    struct string_block_t {
+        std::shared_ptr<storage::block_handle_t> block;
+        uint64_t offset;
+        uint64_t size;
+        std::unique_ptr<string_block_t> next;
+    };
+
+    struct compressed_segment_state {
+        virtual ~compressed_segment_state() {}
+
+        virtual std::string segment_info() const { return ""; }
+
+        virtual std::vector<uint32_t> additional_blocks() const { return std::vector<uint32_t>(); }
+        template<typename TARGET>
+        TARGET& cast() {
+            return reinterpret_cast<TARGET&>(*this);
+        }
+        template<typename TARGET>
+        const TARGET& cast() const {
+            return reinterpret_cast<const TARGET&>(*this);
+        }
+    };
+
+    struct uncompressed_string_segment_state : public compressed_segment_state {
+        ~uncompressed_string_segment_state() override;
+
+        std::unique_ptr<string_block_t> head;
+        std::unordered_map<uint32_t, string_block_t*> overflow_blocks;
+        std::vector<uint32_t> on_disk_blocks;
+
+        std::shared_ptr<storage::block_handle_t> handle(storage::block_manager_t& manager, uint32_t block_id);
+
+        void register_block(storage::block_manager_t& manager, uint32_t block_id);
+
+    private:
+        std::mutex block_lock_;
+        std::unordered_map<uint32_t, std::shared_ptr<storage::block_handle_t>> handles_;
+    };
+
+    struct column_segment_info {
+        uint64_t row_group_index;
+        uint64_t column_id;
+        std::string column_path;
+        uint64_t segment_idx;
+        std::string segment_type;
+        int64_t segment_start;
+        uint64_t segment_count;
+        bool has_updates;
+        uint32_t block_id;
+        std::vector<uint32_t> additional_blocks;
+        uint64_t block_offset;
+        std::string segment_info;
+    };
+
+} // namespace components::table
