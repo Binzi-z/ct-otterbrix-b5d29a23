@@ -13,6 +13,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_persistence.cpp
         test_sql_features.cpp
         test_correctness_bugs.cpp
+        test_sql_semantics.cpp
         test_production_scenarios.cpp
         test_join.cpp
         test_join_raw.cpp
